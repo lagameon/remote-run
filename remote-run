@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""
+remote-run — lightweight CLI for dispatching compute jobs to remote Linux workstations.
+
+Discovers project context from CWD (.remote-run.yaml lookup) and merges
+with global config (~/.config/remote-run/config.yaml).
+
+Usage:
+    remote-run sync [--dry-run]                          # rsync project to server
+    remote-run run <script> [--gpu] [--args "..."] [-f]  # submit job
+    remote-run pull [job_id]                             # pull output/ back
+    remote-run jobs [--status running] [--last N]        # list jobs
+    remote-run log <job_id> [-f] [--tail N]              # view job log
+    remote-run cancel <job_id>                           # cancel job
+    remote-run gpu                                       # GPU status
+    remote-run status                                    # system overview
+    remote-run info                                      # show resolved config
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+# --- Config resolution ---
+
+GLOBAL_CONFIG_PATH = Path.home() / ".config" / "remote-run" / "config.yaml"
+PROJECT_CONFIG_NAME = ".remote-run.yaml"
+
+
+def _load_yaml_simple(path):
+    """Minimal YAML loader — supports flat keys, lists, comments. No dependency."""
+    result = {}
+    current_key = None
+    current_list = None
+    with open(path) as f:
+        for line in f:
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            if stripped.startswith('- '):
+                if current_key and current_list is not None:
+                    val = stripped[2:].strip().strip('"').strip("'")
+                    current_list.append(val)
+                continue
+            if ':' in stripped:
+                current_list = None
+                key, _, val = stripped.partition(':')
+                key = key.strip()
+                val = val.strip()
+                # Strip inline comments (# not inside quotes)
+                if '#' in val and not val.startswith('"') and not val.startswith("'"):
+                    val = val[:val.index('#')].strip()
+                val = val.strip('"').strip("'")
+                if val:
+                    # Try numeric
+                    try:
+                        val = int(val)
+                    except ValueError:
+                        try:
+                            val = float(val)
+                        except ValueError:
+                            if val.lower() in ('true', 'yes'):
+                                val = True
+                            elif val.lower() in ('false', 'no'):
+                                val = False
+                    result[key] = val
+                    current_key = key
+                else:
+                    # Start of list or nested
+                    result[key] = []
+                    current_key = key
+                    current_list = result[key]
+    return result
+
+
+def find_project_root():
+    """Walk up from CWD to find .remote-run.yaml."""
+    d = Path.cwd()
+    while d != d.parent:
+        if (d / PROJECT_CONFIG_NAME).exists():
+            return d
+        d = d.parent
+    return None
+
+
+def load_config():
+    """Merge global + project config."""
+    cfg = {
+        'host': '',  # must be set in global config
+        'api_url': 'http://localhost:9810',
+        'global_excludes': ['.git', '__pycache__', '*.pyc', '.DS_Store', 'node_modules', '.venv', 'venv'],
+    }
+
+    # Global config
+    if GLOBAL_CONFIG_PATH.exists():
+        g = _load_yaml_simple(GLOBAL_CONFIG_PATH)
+        cfg.update(g)
+
+    # Project config
+    project_root = find_project_root()
+    proj = {}
+    if project_root:
+        proj_path = project_root / PROJECT_CONFIG_NAME
+        proj = _load_yaml_simple(proj_path)
+        cfg['local_root'] = str(project_root)
+        cfg['project_name'] = proj.get('project_name', project_root.name)
+
+        # remote_path: from project config (required if no home in global)
+        if 'remote_path' in proj:
+            cfg['remote_path'] = proj['remote_path']
+        elif 'home' in cfg:
+            cfg['remote_path'] = f"{cfg['home']}/{project_root.name}"
+        else:
+            cfg['remote_path'] = None
+
+        # Python / venv resolution
+        venv = proj.get('venv', cfg.get('default_venv'))
+        if venv:
+            cfg['venv'] = venv
+            cfg['python'] = f"{venv}/bin/python3"
+        else:
+            cfg['python'] = 'python3'
+
+        # Merge excludes: global + project
+        excludes = list(cfg.get('global_excludes', []))
+        excludes.extend(proj.get('excludes', []))
+        cfg['excludes'] = excludes
+
+        cfg['gpu'] = proj.get('gpu', False)
+        cfg['timeout'] = proj.get('timeout', 3600)
+    else:
+        cfg['local_root'] = None
+        cfg['project_name'] = None
+
+    return cfg
+
+
+def require_host(cfg):
+    """Ensure host is configured."""
+    if not cfg.get('host'):
+        print("ERROR: No host configured.", file=sys.stderr)
+        print(f"Create {GLOBAL_CONFIG_PATH} with at least:", file=sys.stderr)
+        print("", file=sys.stderr)
+        print("  host: my-server          # SSH host alias", file=sys.stderr)
+        print("  api_url: http://my-server:9810", file=sys.stderr)
+        print("", file=sys.stderr)
+        sys.exit(1)
+
+
+# --- API helper ---
+
+def api(cfg, method, path, data=None, timeout=15):
+    url = f"{cfg['api_url']}{path}"
+    body = json.dumps(data).encode() if data else None
+    headers = {"Content-Type": "application/json"} if body else {}
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        err = e.read().decode()
+        print(f"API Error {e.code}: {err}", file=sys.stderr)
+        sys.exit(1)
+    except urllib.error.URLError as e:
+        print(f"Connection failed: {e.reason}", file=sys.stderr)
+        print(f"Is the server reachable? Try: ssh {cfg.get('host', '<host>')} 'echo ok'",
+              file=sys.stderr)
+        sys.exit(1)
+
+
+# --- Commands ---
+
+def require_project(cfg):
+    if not cfg['local_root']:
+        print(f"ERROR: No {PROJECT_CONFIG_NAME} found in CWD or parent directories.",
+              file=sys.stderr)
+        print(f"Create a {PROJECT_CONFIG_NAME} in your project root.", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_sync(args, cfg):
+    require_project(cfg)
+    require_host(cfg)
+    if not cfg.get('remote_path'):
+        print("ERROR: remote_path not set. Add it to your .remote-run.yaml or set 'home' in global config.",
+              file=sys.stderr)
+        sys.exit(1)
+
+    excludes = []
+    for e in cfg['excludes']:
+        excludes.extend(['--exclude', e])
+
+    cmd = [
+        'rsync', '-az', '--delete', *excludes,
+        f"{cfg['local_root']}/",
+        f"{cfg['host']}:{cfg['remote_path']}/"
+    ]
+    if args.dry_run:
+        cmd.insert(2, '--dry-run')
+        cmd.insert(3, '-v')
+
+    print(f"[{cfg['project_name']}] Syncing -> {cfg['host']}:{cfg['remote_path']}")
+    t0 = time.time()
+    rc = subprocess.call(cmd)
+    if rc == 0:
+        print(f"Sync complete ({time.time()-t0:.1f}s)")
+    else:
+        print(f"Sync failed (rc={rc})", file=sys.stderr)
+        sys.exit(rc)
+
+
+def cmd_run(args, cfg):
+    require_project(cfg)
+    require_host(cfg)
+    if not cfg.get('remote_path'):
+        print("ERROR: remote_path not set. Add it to your .remote-run.yaml or set 'home' in global config.",
+              file=sys.stderr)
+        sys.exit(1)
+
+    script = args.script
+    if not script.startswith('/'):
+        script = os.path.join(cfg['remote_path'], script)
+
+    job_data = {
+        "name": f"{cfg['project_name']}:{os.path.basename(script).replace('.py', '')}",
+        "script_path": script,
+        "python_path": cfg.get('python', 'python3'),
+        "cwd": cfg['remote_path'],
+        "gpu": 1 if (args.gpu or cfg.get('gpu')) else 0,
+    }
+    timeout = args.timeout or cfg.get('timeout', 3600)
+    job_data["timeout"] = timeout
+    if args.args:
+        job_data["args"] = args.args.split()
+
+    # Check for duplicate: same script already running
+    try:
+        existing = api(cfg, "GET", "/jobs?status=running&limit=50")
+        running = existing.get("jobs", [])
+        job_name = job_data["name"]
+        dupes = [j for j in running if j.get("name") == job_name]
+        if dupes:
+            dupe = dupes[0]
+            print(f"WARNING: '{job_name}' is already running (job {dupe['id']}, "
+                  f"started {dupe.get('started_at', '?')[:19]})")
+            if not args.no_sync:
+                # Give user a chance to abort before syncing
+                answer = input("Submit anyway? [y/N] ").strip().lower()
+                if answer != 'y':
+                    print("Aborted.")
+                    sys.exit(0)
+    except Exception:
+        pass  # don't block submission if check fails
+
+    if not args.no_sync:
+        print("Auto-syncing code...")
+        sync_args = argparse.Namespace(dry_run=False)
+        cmd_sync(sync_args, cfg)
+        print()
+
+    resp = api(cfg, "POST", "/jobs", job_data)
+    job_id = resp.get("job", {}).get("id") or resp.get("job_id", "unknown")
+    print(f"Job submitted: {job_id}")
+    print(f"  Project: {cfg['project_name']}")
+    print(f"  Script:  {script}")
+    print(f"  GPU:     {'yes' if job_data['gpu'] else 'no'}")
+    print(f"  Timeout: {timeout}s")
+    print(f"\nMonitor: remote-run log {job_id} -f")
+    print(f"Cancel:  remote-run cancel {job_id}")
+
+    if args.follow:
+        print(f"\n--- Following log (Ctrl+C to detach) ---\n")
+        follow_log(cfg, job_id)
+
+
+def cmd_pull(args, cfg):
+    require_project(cfg)
+    require_host(cfg)
+    if args.job_id:
+        resp = api(cfg, "GET", f"/jobs/{args.job_id}")
+        job = resp.get("job", {})
+        print(f"Job: {job.get('name', args.job_id)} ({job.get('status', '?')})")
+
+    src = f"{cfg['host']}:{cfg['remote_path']}/output/"
+    dst = os.path.join(cfg['local_root'], "output/")
+    cmd = ['rsync', '-az', '--progress', src, dst]
+    print(f"[{cfg['project_name']}] Pulling output from {cfg['host']}...")
+    rc = subprocess.call(cmd)
+    if rc == 0:
+        print("Pull complete.")
+    else:
+        print(f"Pull failed (rc={rc})", file=sys.stderr)
+        sys.exit(rc)
+
+
+def cmd_jobs(args, cfg):
+    resp = api(cfg, "GET", "/jobs")
+    jobs = resp.get("jobs", [])
+
+    # Filter by project if in a project dir
+    if cfg.get('project_name') and not args.all:
+        prefix = f"{cfg['project_name']}:"
+        jobs = [j for j in jobs if j.get("name", "").startswith(prefix)]
+
+    if args.status:
+        jobs = [j for j in jobs if j.get("status") == args.status]
+
+    jobs.sort(key=lambda j: j.get("created_at", ""), reverse=True)
+    if args.last:
+        jobs = jobs[:args.last]
+
+    if not jobs:
+        scope = f" for {cfg['project_name']}" if cfg.get('project_name') and not args.all else ""
+        print(f"No jobs found{scope}. Use --all to see all projects.")
+        return
+
+    fmt = "{:<14s} {:<10s} {:<40s} {:<20s}"
+    print(fmt.format("JOB_ID", "STATUS", "NAME", "CREATED"))
+    print("-" * 86)
+    for j in jobs:
+        status = j.get("status", "?")
+        marker = {"completed": "OK", "failed": "FAIL", "running": ">>",
+                  "queued": "..", "cancelled": "X"}.get(status, status)
+        created = j.get("created_at", "")[:19]
+        name = j.get("name", "?")[:40]
+        print(fmt.format(j.get("id", "?"), marker, name, created))
+
+
+def cmd_log(args, cfg):
+    if args.follow:
+        follow_log(cfg, args.job_id)
+    else:
+        params = f"?tail={args.tail}" if args.tail else ""
+        resp = api(cfg, "GET", f"/jobs/{args.job_id}/log{params}")
+        lines = resp.get("lines")
+        if lines:
+            print("\n".join(lines))
+        else:
+            print(resp.get("log", "(no log)"))
+
+
+def follow_log(cfg, job_id, poll_interval=3):
+    seen = 0
+    while True:
+        try:
+            resp = api(cfg, "GET",
+                       f"/jobs/{job_id}/log?offset={seen}&limit=5000",
+                       timeout=10)
+            lines = resp.get("lines", [])
+            if lines:
+                for line in lines:
+                    print(line, flush=True)
+                seen += len(lines)
+
+            job_resp = api(cfg, "GET", f"/jobs/{job_id}", timeout=10)
+            status = job_resp.get("job", {}).get("status", "")
+            if status in ("completed", "failed", "cancelled"):
+                resp = api(cfg, "GET",
+                           f"/jobs/{job_id}/log?offset={seen}&limit=50000",
+                           timeout=10)
+                for line in resp.get("lines", []):
+                    print(line, flush=True)
+                print(f"\n--- Job {status} ---")
+                break
+
+            time.sleep(poll_interval)
+        except KeyboardInterrupt:
+            print("\n--- Detached (job still running) ---")
+            break
+
+
+def cmd_cancel(args, cfg):
+    resp = api(cfg, "POST", f"/jobs/{args.job_id}/cancel")
+    print(resp.get("message", f"Cancel request sent for {args.job_id}"))
+
+
+def cmd_gpu(args, cfg):
+    require_host(cfg)
+    result = subprocess.run(
+        ['ssh', cfg['host'],
+         'nvidia-smi --query-gpu=name,memory.used,memory.total,'
+         'utilization.gpu,temperature.gpu --format=csv,noheader'],
+        capture_output=True, text=True, timeout=15
+    )
+    if result.returncode == 0:
+        parts = result.stdout.strip().split(', ')
+        if len(parts) >= 5:
+            print(f"GPU:   {parts[0]}")
+            print(f"VRAM:  {parts[1]} / {parts[2]}")
+            print(f"Util:  {parts[3]}")
+            print(f"Temp:  {parts[4]}")
+    else:
+        print("nvidia-smi failed", file=sys.stderr)
+
+
+def cmd_status(args, cfg):
+    require_host(cfg)
+    print(f"=== {cfg['host']} Status ===\n")
+
+    print("[GPU]")
+    cmd_gpu(args, cfg)
+    print()
+
+    print("[Jobs]")
+    try:
+        resp = api(cfg, "GET", "/jobs")
+        jobs = resp.get("jobs", [])
+        running = [j for j in jobs if j.get("status") == "running"]
+        queued = [j for j in jobs if j.get("status") == "queued"]
+        completed = [j for j in jobs if j.get("status") == "completed"]
+        failed = [j for j in jobs if j.get("status") == "failed"]
+        print(f"  Running: {len(running)}  Queued: {len(queued)}  "
+              f"Done: {len(completed)}  Failed: {len(failed)}")
+        for j in running:
+            print(f"  >> {j.get('id')} {j.get('name')}")
+    except Exception as e:
+        print(f"  Job runner unreachable: {e}")
+    print()
+
+    print("[Disk]")
+    result = subprocess.run(
+        ['ssh', cfg['host'],
+         "df -h /home | tail -1 | awk "
+         "'{print \"  Used: \"$3\" / \"$2\" (\"$5\")\"}'"],
+        capture_output=True, text=True, timeout=15
+    )
+    if result.returncode == 0:
+        print(result.stdout.strip())
+
+
+def cmd_info(args, cfg):
+    """Show resolved config for current context."""
+    print("=== remote-run Config (Resolved) ===\n")
+    print(f"Host:          {cfg.get('host') or '(not set)'}")
+    print(f"API:           {cfg.get('api_url')}")
+    print(f"Project:       {cfg.get('project_name', '(none -- not in a project)')}")
+    print(f"Local root:    {cfg.get('local_root', '(none)')}")
+    print(f"Remote path:   {cfg.get('remote_path', '(none)')}")
+    print(f"Python:        {cfg.get('python', '(default)')}")
+    print(f"GPU default:   {cfg.get('gpu', False)}")
+    print(f"Timeout:       {cfg.get('timeout', 3600)}s")
+    if cfg.get('excludes'):
+        print(f"Excludes ({len(cfg['excludes'])}):")
+        for e in cfg['excludes']:
+            print(f"  - {e}")
+
+
+# --- Main ---
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="remote-run: dispatch compute jobs to remote Linux workstations")
+    sub = parser.add_subparsers(dest="command")
+
+    p = sub.add_parser("sync", help="Rsync project to remote server")
+    p.add_argument("--dry-run", action="store_true")
+
+    p = sub.add_parser("run", help="Submit experiment")
+    p.add_argument("script", help="Script path (relative to project root)")
+    p.add_argument("--gpu", action="store_true")
+    p.add_argument("--args", type=str, default="")
+    p.add_argument("--timeout", type=int)
+    p.add_argument("--no-sync", action="store_true")
+    p.add_argument("-f", "--follow", action="store_true")
+
+    p = sub.add_parser("pull", help="Pull output/ from remote server")
+    p.add_argument("job_id", nargs="?")
+
+    p = sub.add_parser("jobs", help="List jobs")
+    p.add_argument("--status",
+                    choices=["running", "queued", "completed", "failed"])
+    p.add_argument("--last", type=int, default=20)
+    p.add_argument("--all", action="store_true",
+                    help="Show all projects, not just current")
+
+    p = sub.add_parser("log", help="View job log")
+    p.add_argument("job_id")
+    p.add_argument("--tail", type=int, default=100)
+    p.add_argument("-f", "--follow", action="store_true")
+
+    p = sub.add_parser("cancel", help="Cancel a job")
+    p.add_argument("job_id")
+
+    sub.add_parser("gpu", help="GPU status")
+    sub.add_parser("status", help="System overview")
+    sub.add_parser("info", help="Show resolved config")
+
+    args = parser.parse_args()
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+
+    cfg = load_config()
+
+    commands = {
+        "sync": cmd_sync, "run": cmd_run, "pull": cmd_pull,
+        "jobs": cmd_jobs, "log": cmd_log, "cancel": cmd_cancel,
+        "gpu": cmd_gpu, "status": cmd_status, "info": cmd_info,
+    }
+    commands[args.command](args, cfg)
+
+
+if __name__ == "__main__":
+    main()
